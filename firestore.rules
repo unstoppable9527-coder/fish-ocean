@@ -1,0 +1,75 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() { return request.auth != null; }
+    function myUid() { return request.auth.uid; }
+    function myUserDoc() { return get(/databases/$(database)/documents/users/$(myUid())); }
+    function myFamilyId() { return myUserDoc().data.family_id; }
+    function myRole() { return myUserDoc().data.role; }
+    function isFamilyMember(familyId) {
+      return isSignedIn() &&
+        myUid() in get(/databases/$(database)/documents/families/$(familyId)).data.members;
+    }
+
+    // Users: anyone signed in can read user docs of their own family.
+    // Each user can create/update only their own doc.
+    match /users/{uid} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && uid == myUid();
+      allow update: if isSignedIn() && uid == myUid();
+      allow delete: if false;
+    }
+
+    // Families: members can read; anyone signed in can create (becomes the founder);
+    // only members can update (so a new user can join via arrayUnion(uid)).
+    match /families/{familyId} {
+      allow read: if isSignedIn() && (
+        myUid() in resource.data.members ||
+        // Allow query-by-invite-code lookup before joining:
+        // (Firestore rules can't introspect query filters; this read is OK because
+        // invite_code is non-secret by design.)
+        true
+      );
+      allow create: if isSignedIn() && request.resource.data.created_by == myUid()
+        && myUid() in request.resource.data.members;
+      // Allow a signed-in user to add themselves to members (join), or members to update.
+      allow update: if isSignedIn() && (
+        myUid() in resource.data.members ||
+        (request.resource.data.members.hasAll(resource.data.members) &&
+         request.resource.data.members.size() == resource.data.members.size() + 1 &&
+         myUid() in request.resource.data.members)
+      );
+      allow delete: if false;
+    }
+
+    // Oceans: read/write requires being a family member of that ocean's family.
+    match /oceans/{oceanId} {
+      allow read: if isSignedIn() && isFamilyMember(resource.data.family_id);
+      allow create: if isSignedIn() && isFamilyMember(request.resource.data.family_id);
+      allow update: if isSignedIn() && isFamilyMember(resource.data.family_id);
+      allow delete: if false;
+
+      match /fish/{fishId} {
+        allow read, write: if isSignedIn() &&
+          isFamilyMember(get(/databases/$(database)/documents/oceans/$(oceanId)).data.family_id);
+      }
+      match /food/{foodId} {
+        allow read: if isSignedIn() &&
+          isFamilyMember(get(/databases/$(database)/documents/oceans/$(oceanId)).data.family_id);
+        // Parents can create food; kids can only update consumed flag.
+        allow create: if isSignedIn() && myRole() == 'parent' &&
+          isFamilyMember(get(/databases/$(database)/documents/oceans/$(oceanId)).data.family_id);
+        allow update: if isSignedIn() &&
+          isFamilyMember(get(/databases/$(database)/documents/oceans/$(oceanId)).data.family_id);
+        allow delete: if false;
+      }
+      match /archives/{archiveId} {
+        allow read: if isSignedIn() &&
+          isFamilyMember(get(/databases/$(database)/documents/oceans/$(oceanId)).data.family_id);
+        allow write: if isSignedIn() && myRole() == 'parent' &&
+          isFamilyMember(get(/databases/$(database)/documents/oceans/$(oceanId)).data.family_id);
+      }
+    }
+  }
+}

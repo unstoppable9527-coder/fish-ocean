@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>海洋觀測鏡</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;600&family=Quicksand:wght@500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./css/style.css">
+</head>
+<body class="kid">
+<canvas id="ocean"></canvas>
+<div class="scope-frame">
+  <span class="rivet tl"></span><span class="rivet tr"></span>
+  <span class="rivet bl"></span><span class="rivet br"></span>
+</div>
+<div class="kid-overlay" id="kid-overlay">海洋連線中...</div>
+
+<div class="ocean-switcher" id="ocean-switcher">
+  <button id="btn-mine" class="active">🐠 我的</button>
+  <button id="btn-family">🌊 家庭</button>
+</div>
+
+<div class="food-bag" id="food-bag">
+  <h3>🍱 飼料背包</h3>
+  <div id="food-list"><p class="muted">還沒有飼料 — 等爸爸或媽媽給你～</p></div>
+</div>
+
+<script type="module">
+import { auth, db } from './js/firebase-init.js';
+import {
+  onAuthStateChanged, getUserDoc,
+  collection, query, where, getDocs, doc, getDoc,
+  addDoc, serverTimestamp,
+} from './js/auth.js';
+import { onSnapshot, updateDoc } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
+
+// Common fish only — rare species (🐬 海豚, 🐢 海龜, 🐙 章魚, 🦈 鯊魚) are reserved for rare-fish system
+const COMMON_FISH = ['🐠', '🐟', '🐡', '🦐', '🪼'];
+
+// Fixed reef decorations on the seafloor — fish hide here when calm-button is pressed (Task 9, week 3).
+// Positions are screen-ratio based so they reflow on resize. Each cluster has a hide-anchor (cx, cy).
+const REEF_LAYOUT = [
+  { xRatio: 0.14, items: [
+    { emoji: '🪸', dx: 0,   dy: -8,  size: 60 },
+    { emoji: '🪨', dx: -32, dy: 6,   size: 46 },
+    { emoji: '🪸', dx: 28,  dy: 4,   size: 50 },
+  ]},
+  { xRatio: 0.5, items: [
+    { emoji: '🪨', dx: -28, dy: 4,   size: 60 },
+    { emoji: '🪨', dx: 24,  dy: 6,   size: 52 },
+    { emoji: '🪸', dx: 0,   dy: -22, size: 48 },
+  ]},
+  { xRatio: 0.84, items: [
+    { emoji: '🪸', dx: -2,  dy: -10, size: 64 },
+    { emoji: '🪸', dx: -32, dy: 8,   size: 46 },
+    { emoji: '🪨', dx: 30,  dy: 6,   size: 44 },
+  ]},
+];
+
+const canvas = document.getElementById('ocean');
+const ctx = canvas.getContext('2d');
+function resize() {
+  canvas.width = window.innerWidth * devicePixelRatio;
+  canvas.height = window.innerHeight * devicePixelRatio;
+  canvas.style.width = window.innerWidth + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// World state ----
+const fishes = []; // {emoji, x, y, vx, vy, size, wob}
+const foodPellets = []; // {x, y, vy, foodId}
+let currentOceanId = null;
+let myOceanId = null;
+let familyOceanId = null;
+let me = null;
+let foodUnsub = null;
+
+function randomCruiseSpeed() {
+  return (Math.random() < 0.5 ? -1 : 1) * (0.4 + Math.random() * 0.6);
+}
+
+// Build a local visual fish from a stored Firestore doc.
+// Position/velocity are NOT persisted — they're freshly randomized on each load.
+function fishFromDoc(id, data) {
+  const W = window.innerWidth, H = window.innerHeight;
+  const v = randomCruiseSpeed();
+  return {
+    id,
+    emoji: data.emoji,
+    x: Math.random() * W,
+    y: 80 + Math.random() * (H - 160),
+    vx: v,
+    target_vx: v,
+    next_turn_at: performance.now() + 3000 + Math.random() * 5000,
+    vy: 0,
+    size: data.size,
+    maxSize: data.maxSize,
+    wob: Math.random() * Math.PI * 2,
+    offscreen: false,
+    return_at: 0,
+    _dirty: false,
+  };
+}
+
+async function loadFishFromFirestore(oceanId) {
+  const snap = await getDocs(collection(db, `oceans/${oceanId}/fish`));
+  const out = [];
+  snap.forEach(d => out.push(fishFromDoc(d.id, d.data())));
+  return out;
+}
+
+async function seedInitialFishIfEmpty(oceanId, n = 6) {
+  const snap = await getDocs(collection(db, `oceans/${oceanId}/fish`));
+  if (!snap.empty) return;
+  const writes = [];
+  for (let i = 0; i < n; i++) {
+    const emoji = COMMON_FISH[Math.floor(Math.random() * COMMON_FISH.length)];
+    writes.push(addDoc(collection(db, `oceans/${oceanId}/fish`), {
+      emoji,
+      size: 22 + Math.random() * 6,
+      maxSize: 42 + Math.random() * 14,
+      created_at: serverTimestamp(),
+    }));
+  }
+  await Promise.all(writes);
+}
+
+// Debounced size-write so we don't hammer Firestore on every bite.
+let flushTimer = null;
+function scheduleFlush() {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => { flushTimer = null; flushPendingFishWrites(); }, 2000);
+}
+async function flushPendingFishWrites() {
+  if (!currentOceanId) return;
+  const dirty = fishes.filter(f => f._dirty && f.id);
+  if (!dirty.length) return;
+  const oceanIdAtStart = currentOceanId;
+  await Promise.all(dirty.map(async f => {
+    f._dirty = false;
+    try {
+      await updateDoc(doc(db, `oceans/${oceanIdAtStart}/fish/${f.id}`), { size: f.size });
+    } catch (e) { /* ignore */ }
+  }));
+}
+window.addEventListener('beforeunload', () => { flushPendingFishWrites(); });
+
+function drawBackground() {
+  const W = window.innerWidth, H = window.innerHeight;
+  // subtle bright wash near surface
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, 'rgba(255, 255, 255, 0.18)');
+  grad.addColorStop(0.6, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // sandy floor
+  ctx.fillStyle = 'rgba(255, 235, 190, 0.55)';
+  ctx.beginPath();
+  ctx.moveTo(0, H - 50);
+  for (let x = 0; x <= W; x += 30) {
+    ctx.lineTo(x, H - 50 + Math.sin((x + performance.now() / 800) / 60) * 6);
+  }
+  ctx.lineTo(W, H);
+  ctx.lineTo(0, H);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawReef() {
+  const W = window.innerWidth, H = window.innerHeight;
+  const floorY = H - 50;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  for (const cluster of REEF_LAYOUT) {
+    const cx = W * cluster.xRatio;
+    for (const it of cluster.items) {
+      ctx.font = `${it.size}px serif`;
+      ctx.fillText(it.emoji, cx + it.dx, floorY + it.dy + 4);
+    }
+  }
+}
+
+// Returns visible reef anchor points (used later by the calm-button hide logic)
+function reefAnchors() {
+  const W = window.innerWidth, H = window.innerHeight;
+  return REEF_LAYOUT.map(c => ({ x: W * c.xRatio, y: H - 60 }));
+}
+window.__reefAnchors = reefAnchors; // exposed for upcoming calm-button feature
+
+function step() {
+  const W = window.innerWidth, H = window.innerHeight;
+  ctx.clearRect(0, 0, W, H);
+  drawBackground();
+  drawReef();
+
+  // Move food pellets down toward bottom
+  for (let i = foodPellets.length - 1; i >= 0; i--) {
+    const p = foodPellets[i];
+    p.y += p.vy;
+    p.vy = Math.min(p.vy + 0.02, 1.2);
+
+    // nearest visible fish chases
+    let nearest = null, nd = 1e9;
+    for (const f of fishes) {
+      if (f.offscreen) continue;
+      const d = Math.hypot(f.x - p.x, f.y - p.y);
+      if (d < nd) { nd = d; nearest = f; }
+    }
+    if (nearest && nd < 220) {
+      const dx = p.x - nearest.x, dy = p.y - nearest.y;
+      const len = Math.hypot(dx, dy) || 1;
+      nearest.vx = (dx / len) * 1.5;
+      nearest.target_vx = nearest.vx; // don't fight chase with steering
+      nearest.vy = (dy / len) * 1.2;
+      if (nd < 30) {
+        // eaten — fish grows a tiny bit, capped at its personal maxSize
+        consumeFood(p.foodId);
+        foodPellets.splice(i, 1);
+        const newSize = Math.min(nearest.size + 1.2, nearest.maxSize);
+        if (newSize !== nearest.size) {
+          nearest.size = newSize;
+          nearest._dirty = true;
+          scheduleFlush();
+        }
+        nearest.vy = 0;
+        nearest.target_vx = randomCruiseSpeed();
+        nearest.next_turn_at = performance.now() + 3000 + Math.random() * 5000;
+        continue;
+      }
+    }
+    if (p.y > H - 30) {
+      // sank to floor; remove without consuming
+      foodPellets.splice(i, 1);
+    }
+
+    ctx.font = '24px serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('🟤', p.x, p.y);
+  }
+
+  // Move fish
+  const now = performance.now();
+  for (const f of fishes) {
+    if (f.offscreen) {
+      // Wait offscreen 1-5s, then re-enter from the side opposite to last travel direction.
+      if (now >= f.return_at) {
+        f.offscreen = false;
+        const enterFromLeft = Math.random() < 0.5;
+        f.x = enterFromLeft ? -40 : W + 40;
+        f.y = 80 + Math.random() * (H - 160);
+        f.target_vx = (enterFromLeft ? 1 : -1) * (0.4 + Math.random() * 0.6);
+        f.vx = f.target_vx;
+        f.next_turn_at = now + 3000 + Math.random() * 5000;
+      }
+      continue;
+    }
+
+    // Occasional natural direction change
+    if (now >= f.next_turn_at) {
+      f.target_vx = randomCruiseSpeed();
+      f.next_turn_at = now + 3000 + Math.random() * 5000;
+    }
+    // Smoothly steer current vx toward target
+    f.vx += (f.target_vx - f.vx) * 0.02;
+
+    f.x += f.vx;
+    f.y += f.vy + Math.sin(f.wob) * 0.3;
+    f.wob += 0.04;
+    f.vy *= 0.95;
+
+    // When leaving the side of the screen, hide for 1-5s instead of wrapping immediately.
+    if (f.x < -50 || f.x > W + 50) {
+      f.offscreen = true;
+      f.return_at = now + 1000 + Math.random() * 4000;
+      continue;
+    }
+    if (f.y < 60) f.y = 60;
+    if (f.y > H - 50) f.y = H - 50;
+
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    // Fish emoji default face LEFT, so flip horizontally when swimming right.
+    ctx.scale(f.vx >= 0 ? -1 : 1, 1);
+    ctx.font = `${f.size}px serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(f.emoji, 0, 0);
+    ctx.restore();
+  }
+
+  requestAnimationFrame(step);
+}
+
+async function consumeFood(foodId) {
+  if (!currentOceanId) return;
+  try {
+    await updateDoc(doc(db, `oceans/${currentOceanId}/food/${foodId}`), { consumed: true });
+  } catch (e) { /* no-op for now */ }
+}
+
+function dropFoodPellet(foodId) {
+  // One packet = 3 pellets, dropped at a random spot with small spread + slight time stagger.
+  const W = window.innerWidth;
+  const baseX = 80 + Math.random() * (W - 160);
+  for (let i = 0; i < 3; i++) {
+    setTimeout(() => {
+      foodPellets.push({
+        x: baseX + (Math.random() - 0.5) * 70,
+        y: 60 + Math.random() * 20,
+        vy: 0.4 + Math.random() * 0.3,
+        foodId,
+      });
+    }, i * 140);
+  }
+}
+
+function renderFoodList(foods) {
+  const list = document.getElementById('food-list');
+  const unconsumed = foods.filter(f => !f.consumed);
+  if (!unconsumed.length) {
+    list.innerHTML = '<p class="muted">還沒有飼料 — 等爸爸或媽媽給你～</p>';
+    return;
+  }
+  list.innerHTML = '';
+  unconsumed.forEach(f => {
+    const item = document.createElement('div');
+    item.className = 'food-item';
+    const who = f.given_by_name || '家長';
+    item.innerHTML = `<div><b>${who}</b> 給了你一包飼料</div>` +
+      (f.note ? `<div class="note">「${f.note}」</div>` : '') +
+      `<div class="muted" style="font-size:12px;margin-top:4px;">點一下灑進海裡 ✨</div>`;
+    item.onclick = () => {
+      dropFoodPellet(f.id);
+      item.style.opacity = '0.4';
+      item.style.pointerEvents = 'none';
+    };
+    list.appendChild(item);
+  });
+}
+
+async function findOcean(familyId, owner) {
+  const q = query(collection(db, 'oceans'), where('family_id', '==', familyId), where('owner', '==', owner));
+  const snap = await getDocs(q);
+  return snap.empty ? null : { id: snap.docs[0].id, ...snap.docs[0].data() };
+}
+
+async function switchOcean(oceanId, label) {
+  if (currentOceanId === oceanId) return;
+  // Flush any pending writes for the ocean we're leaving, before switching context.
+  await flushPendingFishWrites();
+  if (foodUnsub) { foodUnsub(); foodUnsub = null; }
+
+  currentOceanId = oceanId;
+  fishes.length = 0;
+  foodPellets.length = 0;
+  document.getElementById('kid-overlay').textContent = `${label}（讀取中...）`;
+  document.getElementById('btn-mine').classList.toggle('active', oceanId === myOceanId);
+  document.getElementById('btn-family').classList.toggle('active', oceanId === familyOceanId);
+
+  // Seed-if-empty + load this ocean's persisted fish.
+  await seedInitialFishIfEmpty(oceanId);
+  if (currentOceanId !== oceanId) return; // user switched again mid-load
+  const loaded = await loadFishFromFirestore(oceanId);
+  if (currentOceanId !== oceanId) return;
+  fishes.push(...loaded);
+  document.getElementById('kid-overlay').textContent = label;
+
+  // Re-subscribe to food
+  foodUnsub = onSnapshot(collection(db, `oceans/${oceanId}/food`), (snap) => {
+    const foods = [];
+    snap.forEach(d => foods.push({ id: d.id, ...d.data() }));
+    foods.sort((a, b) => (b.given_at?.toMillis?.() ?? 0) - (a.given_at?.toMillis?.() ?? 0));
+    renderFoodList(foods);
+  });
+}
+
+onAuthStateChanged(auth, async (user) => {
+  if (!user) { location.href = './index.html'; return; }
+  me = await getUserDoc(user.uid);
+  if (!me || me.role !== 'kid' || !me.family_id) { location.href = './index.html'; return; }
+
+  const myOcean = await findOcean(me.family_id, user.uid);
+  const familyOcean = await findOcean(me.family_id, 'family');
+  if (!myOcean) {
+    document.getElementById('kid-overlay').textContent = '海洋還沒準備好，請爸媽協助';
+    return;
+  }
+  myOceanId = myOcean.id;
+  familyOceanId = familyOcean ? familyOcean.id : null;
+
+  // Hide family switcher button if no family ocean exists
+  if (!familyOceanId) document.getElementById('btn-family').style.display = 'none';
+
+  step();
+  switchOcean(myOceanId, `${me.display_name}的海洋 🌊`);
+
+  document.getElementById('btn-mine').onclick = () => switchOcean(myOceanId, `${me.display_name}的海洋 🌊`);
+  document.getElementById('btn-family').onclick = () => {
+    if (familyOceanId) switchOcean(familyOceanId, `${familyOcean.name} 🌊`);
+  };
+});
+</script>
+</body>
+</html>

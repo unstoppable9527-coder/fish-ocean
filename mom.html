@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>家長端 — 海洋觀測鏡</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;600&family=Quicksand:wght@500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+<div class="parent-shell">
+  <div class="card">
+    <div class="row" style="justify-content:space-between;align-items:flex-start;">
+      <div style="flex:3;">
+        <h2 id="greeting">嗨</h2>
+        <p class="muted" id="family-info">載入中...</p>
+        <p class="muted" id="invite-info"></p>
+      </div>
+      <div style="flex:1;text-align:right;"><button id="btn-logout" class="ghost">登出</button></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>給飼料 🐟</h3>
+    <p class="muted">看到孩子日常表現好就按一下。</p>
+
+    <div class="muted" style="margin-top:8px;">給誰？<b id="target-label" style="color:var(--ocean-1);">（請選擇）</b></div>
+    <div class="target-picker" id="target-picker"></div>
+
+    <textarea id="feed-note" rows="2" placeholder="（選填）可以寫一句話，例如：今天主動收玩具"></textarea>
+    <button id="btn-give-food">給飼料給 <span id="btn-target-label">…</span></button>
+    <p class="feed-cap-bar" id="cap-bar"></p>
+    <p id="feed-error" class="muted" style="color:#c0392b;"></p>
+  </div>
+</div>
+
+<script type="module">
+import { auth, db } from './js/firebase-init.js';
+import {
+  onAuthStateChanged, signOut, getUserDoc, getFamily,
+  collection, query, where, getDocs, addDoc, serverTimestamp, doc, getDoc,
+} from './js/auth.js';
+
+let me = null, family = null, oceans = [], selectedOceanId = null;
+const DAILY_CAP = 5;
+
+function startOfTodayMs() {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+async function todaysGivenCount(uid) {
+  // Count food docs across all oceans this parent gave today.
+  const startMs = startOfTodayMs();
+  let total = 0;
+  for (const o of oceans) {
+    const q = query(collection(db, `oceans/${o.id}/food`), where('given_by', '==', uid));
+    const snap = await getDocs(q);
+    snap.forEach(d => {
+      const t = d.data().given_at?.toMillis?.() ?? 0;
+      if (t >= startMs) total++;
+    });
+  }
+  return total;
+}
+
+async function refreshCapBar() {
+  const used = await todaysGivenCount(auth.currentUser.uid);
+  const left = Math.max(0, DAILY_CAP - used);
+  document.getElementById('cap-bar').textContent = `今天還可以給 ${left} 包（每日上限 ${DAILY_CAP}）`;
+  document.getElementById('btn-give-food').disabled = left <= 0;
+}
+
+function renderTargetPicker() {
+  const wrap = document.getElementById('target-picker');
+  wrap.innerHTML = '';
+  oceans.forEach(o => {
+    const btn = document.createElement('button');
+    btn.textContent = o.owner === 'family' ? `🌊 ${o.name}` : `🐠 ${o.name}`;
+    btn.classList.toggle('active', o.id === selectedOceanId);
+    btn.onclick = () => { selectedOceanId = o.id; renderTargetPicker(); };
+    wrap.appendChild(btn);
+  });
+  const sel = oceans.find(o => o.id === selectedOceanId);
+  document.getElementById('target-label').textContent = sel ? `→ ${sel.name}` : '（請選擇）';
+  document.getElementById('btn-target-label').textContent = sel ? sel.name : '...';
+}
+
+async function loadOceans() {
+  const q = query(collection(db, 'oceans'), where('family_id', '==', family.id));
+  const snap = await getDocs(q);
+  oceans = [];
+  for (const d of snap.docs) {
+    const data = { id: d.id, ...d.data() };
+    if (data.owner !== 'family') {
+      const userSnap = await getDoc(doc(db, 'users', data.owner));
+      data.ownerName = userSnap.exists() ? userSnap.data().display_name : data.owner;
+      data.name = `${data.ownerName}的海洋`;
+    }
+    oceans.push(data);
+  }
+  // kids first, family ocean last (so default selection is a kid)
+  oceans.sort((a, b) => (a.owner === 'family' ? 1 : -1));
+  if (!selectedOceanId && oceans.length) selectedOceanId = oceans[0].id;
+  renderTargetPicker();
+}
+
+document.getElementById('btn-give-food').onclick = async () => {
+  const note = document.getElementById('feed-note').value.trim();
+  const err = document.getElementById('feed-error');
+  err.textContent = '';
+  if (!selectedOceanId) { err.textContent = '請選擇要給哪個海洋'; return; }
+  const used = await todaysGivenCount(auth.currentUser.uid);
+  if (used >= DAILY_CAP) { err.textContent = '今天的飼料額度用完了，明天再來吧 🌙'; return; }
+  try {
+    await addDoc(collection(db, `oceans/${selectedOceanId}/food`), {
+      given_by: auth.currentUser.uid,
+      given_by_name: me.display_name,
+      given_at: serverTimestamp(),
+      note,
+      consumed: false,
+    });
+    document.getElementById('feed-note').value = '';
+    await refreshCapBar();
+  } catch (e) { err.textContent = e.message; }
+};
+
+document.getElementById('btn-logout').onclick = async () => {
+  await signOut(auth);
+  location.href = './index.html';
+};
+
+onAuthStateChanged(auth, async (user) => {
+  if (!user) { location.href = './index.html'; return; }
+  me = await getUserDoc(user.uid);
+  if (!me || me.role !== 'parent' || !me.family_id) {
+    location.href = './index.html'; return;
+  }
+  family = await getFamily(me.family_id);
+  document.getElementById('greeting').textContent = `嗨，${me.display_name}`;
+  document.getElementById('family-info').textContent = `家庭：${family.name}`;
+  document.getElementById('invite-info').textContent = `家庭碼：${family.invite_code}（給家人註冊用）`;
+  await loadOceans();
+  await refreshCapBar();
+});
+</script>
+</body>
+</html>

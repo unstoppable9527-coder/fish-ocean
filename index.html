@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>海洋觀測鏡</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;600&family=Quicksand:wght@500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+
+<div id="step-loading" class="card step">
+  <h1>🌊 海洋觀測鏡</h1>
+  <p class="muted">正在連線到海底...</p>
+</div>
+
+<div id="step-auth" class="card step hidden">
+  <h1>🌊 歡迎</h1>
+  <p class="muted">給孩子的海，給家庭的小日常。</p>
+  <div id="auth-mode-login">
+    <input id="login-email" type="email" placeholder="Email" autocomplete="email">
+    <input id="login-password" type="password" placeholder="密碼" autocomplete="current-password">
+    <button id="btn-login">登入</button>
+    <button id="btn-google" class="ghost">用 Google 登入</button>
+    <p class="muted">第一次來？<a href="#" id="link-signup">註冊新帳號</a></p>
+    <p id="auth-error" class="muted" style="color:#c0392b;"></p>
+  </div>
+  <div id="auth-mode-signup" class="hidden">
+    <input id="signup-email" type="email" placeholder="Email" autocomplete="email">
+    <input id="signup-password" type="password" placeholder="設定密碼（至少 6 字）" autocomplete="new-password">
+    <button id="btn-signup">下一步</button>
+    <button id="btn-signup-google" class="ghost">用 Google 註冊</button>
+    <p class="muted"><a href="#" id="link-login">已經有帳號？回登入</a></p>
+    <p id="signup-error" class="muted" style="color:#c0392b;"></p>
+  </div>
+</div>
+
+<div id="step-role" class="card step hidden">
+  <h1>你是...？</h1>
+  <p class="muted">選擇身分後我們繼續設定。</p>
+  <div class="row">
+    <button id="btn-role-parent">爸爸 / 媽媽</button>
+    <button id="btn-role-kid" class="ghost" style="background:var(--coral);color:white;">我是小朋友</button>
+  </div>
+</div>
+
+<div id="step-parent-setup" class="card step hidden">
+  <h1>家長設定</h1>
+  <input id="parent-name" type="text" placeholder="你想顯示的名字（例如：媽媽）">
+  <p class="muted" style="margin-top:16px;">這是這個家第一次使用嗎？</p>
+  <div class="row">
+    <button id="btn-create-family">是，建立新家庭海洋</button>
+    <button id="btn-join-family" class="ghost">不，加入現有家庭</button>
+  </div>
+  <div id="create-family-form" class="hidden" style="margin-top:12px;">
+    <input id="family-ocean-name" type="text" placeholder="家庭海洋的名字（例如：張家海洋）">
+    <button id="btn-confirm-create-family">建立</button>
+  </div>
+  <div id="join-family-form" class="hidden" style="margin-top:12px;">
+    <input id="parent-invite-code" type="text" placeholder="家庭碼（6 個英數字）" style="text-transform:uppercase;">
+    <button id="btn-confirm-join-parent">加入</button>
+  </div>
+  <p id="parent-setup-error" class="muted" style="color:#c0392b;"></p>
+</div>
+
+<div id="step-kid-setup" class="card step hidden">
+  <h1>嗨，小朋友！</h1>
+  <p class="muted">先告訴我你叫什麼名字。</p>
+  <input id="kid-name" type="text" placeholder="你的名字">
+  <input id="kid-invite-code" type="text" placeholder="家庭碼（爸媽會給你）" style="text-transform:uppercase;">
+  <button id="btn-kid-join">進入海洋</button>
+  <p id="kid-setup-error" class="muted" style="color:#c0392b;"></p>
+</div>
+
+<script type="module">
+import {
+  signUpEmail, signInEmail, signInGoogle, signOut,
+  onAuthStateChanged, getUserDoc, createFamily, joinFamilyByCode, getFamily,
+} from './js/auth.js';
+import { auth } from './js/firebase-init.js';
+
+const steps = ['loading', 'auth', 'role', 'parent-setup', 'kid-setup'];
+function show(name) {
+  steps.forEach(s => document.getElementById(`step-${s}`).classList.toggle('hidden', s !== name));
+}
+
+// Route logged-in users to mom.html or kid.html
+function routeByRole(userDoc) {
+  if (!userDoc) { show('role'); return; }
+  if (!userDoc.family_id) { show(userDoc.role === 'kid' ? 'kid-setup' : 'parent-setup'); return; }
+  if (userDoc.role === 'parent') location.href = './mom.html';
+  else if (userDoc.role === 'kid') location.href = './kid.html';
+}
+
+onAuthStateChanged(auth, async (user) => {
+  if (!user) { show('auth'); return; }
+  show('loading');
+  const userDoc = await getUserDoc(user.uid);
+  routeByRole(userDoc);
+});
+
+// --- Auth handlers ---
+document.getElementById('link-signup').onclick = (e) => {
+  e.preventDefault();
+  document.getElementById('auth-mode-login').classList.add('hidden');
+  document.getElementById('auth-mode-signup').classList.remove('hidden');
+};
+document.getElementById('link-login').onclick = (e) => {
+  e.preventDefault();
+  document.getElementById('auth-mode-signup').classList.add('hidden');
+  document.getElementById('auth-mode-login').classList.remove('hidden');
+};
+
+document.getElementById('btn-login').onclick = async () => {
+  const email = document.getElementById('login-email').value.trim();
+  const pwd = document.getElementById('login-password').value;
+  const err = document.getElementById('auth-error');
+  err.textContent = '';
+  try { await signInEmail(email, pwd); }
+  catch (e) { err.textContent = e.message; }
+};
+document.getElementById('btn-signup').onclick = async () => {
+  const email = document.getElementById('signup-email').value.trim();
+  const pwd = document.getElementById('signup-password').value;
+  const err = document.getElementById('signup-error');
+  err.textContent = '';
+  try { await signUpEmail(email, pwd); }
+  catch (e) { err.textContent = e.message; }
+};
+const googleBtn = async () => {
+  try { await signInGoogle(); } catch (e) {
+    document.getElementById('auth-error').textContent = e.message;
+    document.getElementById('signup-error').textContent = e.message;
+  }
+};
+document.getElementById('btn-google').onclick = googleBtn;
+document.getElementById('btn-signup-google').onclick = googleBtn;
+
+// --- Role pick ---
+document.getElementById('btn-role-parent').onclick = () => show('parent-setup');
+document.getElementById('btn-role-kid').onclick = () => show('kid-setup');
+
+// --- Parent setup ---
+document.getElementById('btn-create-family').onclick = () => {
+  document.getElementById('create-family-form').classList.remove('hidden');
+  document.getElementById('join-family-form').classList.add('hidden');
+};
+document.getElementById('btn-join-family').onclick = () => {
+  document.getElementById('join-family-form').classList.remove('hidden');
+  document.getElementById('create-family-form').classList.add('hidden');
+};
+document.getElementById('btn-confirm-create-family').onclick = async () => {
+  const name = document.getElementById('parent-name').value.trim();
+  const oceanName = document.getElementById('family-ocean-name').value.trim();
+  const err = document.getElementById('parent-setup-error');
+  if (!name || !oceanName) { err.textContent = '請填寫名字和家庭海洋名稱'; return; }
+  try {
+    const { inviteCode } = await createFamily(auth.currentUser.uid, name, oceanName);
+    alert(`家庭已建立！家庭碼是：${inviteCode}\n\n把這個碼給爸爸/媽媽和孩子們，他們註冊時要輸入。`);
+    location.href = './mom.html';
+  } catch (e) { err.textContent = e.message; }
+};
+document.getElementById('btn-confirm-join-parent').onclick = async () => {
+  const name = document.getElementById('parent-name').value.trim();
+  const code = document.getElementById('parent-invite-code').value.trim().toUpperCase();
+  const err = document.getElementById('parent-setup-error');
+  if (!name || !code) { err.textContent = '請填寫名字和家庭碼'; return; }
+  try {
+    await joinFamilyByCode(auth.currentUser.uid, name, 'parent', code);
+    location.href = './mom.html';
+  } catch (e) { err.textContent = e.message; }
+};
+
+// --- Kid setup ---
+document.getElementById('btn-kid-join').onclick = async () => {
+  const name = document.getElementById('kid-name').value.trim();
+  const code = document.getElementById('kid-invite-code').value.trim().toUpperCase();
+  const err = document.getElementById('kid-setup-error');
+  if (!name || !code) { err.textContent = '請填寫名字和家庭碼'; return; }
+  try {
+    await joinFamilyByCode(auth.currentUser.uid, name, 'kid', code);
+    location.href = './kid.html';
+  } catch (e) { err.textContent = e.message; }
+};
+</script>
+</body>
+</html>
